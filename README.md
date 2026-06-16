@@ -120,14 +120,13 @@ Client:  <old-sha> <new-sha> <ref-name>\0<capabilities>
          PACK 二进制数据（所有提交/树/blob 对象）
 ```
 
-我们的实现步骤（见 [protocol.py - receive_pack](file:///d:/trae-bz/TraeProjects/13/git_host/protocol.py#L200-L234)）：
+我们的实现步骤（见 [protocol.py - receive_pack](file:///d:/trae-bz/TraeProjects/13/git_host/protocol.py#L257-L300)）：
 
 1. **解析请求体**：`parse_receive_pack_body` 分离引用更新列表、capabilities、pack 数据
-2. **执行 pre-receive 钩子**：在任何修改前做整体校验（受保护分支、权限等）
-3. **写入 pack 文件**：将 pack 数据写入 `objects/pack/pack-<sha>.pack`
-4. **索引 pack 文件**：调用 `git index-pack` 校验完整性并生成 `.idx` 索引
-5. **逐条执行 update 钩子**：每个引用更新前做细粒度校验
-6. **原子更新引用**：通过文件锁串行化，逐比较 old-sha 与当前值，一致才写入
+2. **执行 pre-receive 钩子**：在任何修改前做整体校验（受保护分支等），失败则**全部**引用更新被拒绝
+3. **接收并索引 pack 文件**：将 pack 数据写入 `objects/pack/pack-<sha>.pack`，调用 `git index-pack --fix-thin` 校验完整性；索引失败则删除坏 pack 并拒绝推送
+4. **校验对象可达性**：用 `git cat-file -e <sha>` 逐个验证每个 new_sha 对象是否真实存在且可读，不存在则拒绝更新引用
+5. **原子更新引用**：获取全局文件锁，在锁内先校验所有引用的 CAS、钩子、分支创建冲突，全部通过才逐条写入；任何一个失败则**全部回滚**，不做任何写入
 
 服务端响应（report-status 能力开启时）：
 

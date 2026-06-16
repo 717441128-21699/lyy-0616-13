@@ -1,3 +1,4 @@
+import subprocess
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -13,8 +14,9 @@ class HookResult:
 
 
 class ServerHooks:
-    def __init__(self, repo: Repository):
+    def __init__(self, repo: Repository, bypass_protection: bool = False):
         self.repo = repo
+        self.bypass_protection = bypass_protection
 
     def pre_receive(self, updates: List[Tuple[str, str, str]]) -> HookResult:
         for old_sha, new_sha, ref_name in updates:
@@ -37,9 +39,17 @@ class ServerHooks:
         if branch_name not in PROTECTED_BRANCHES:
             return HookResult(True, "OK")
 
-        zero_sha = "0" * 40
-        if old_sha == zero_sha:
+        if self.bypass_protection:
             return HookResult(True, "OK")
+
+        zero_sha = "0" * 40
+
+        if old_sha == zero_sha and new_sha != zero_sha:
+            return HookResult(
+                False,
+                f"[remote rejected] {branch_name} - creating protected branch via push is not allowed, use merge request",
+                1,
+            )
 
         if new_sha == zero_sha:
             return HookResult(
@@ -48,21 +58,8 @@ class ServerHooks:
                 1,
             )
 
-        if self._is_force_push(old_sha, new_sha):
-            return HookResult(
-                False,
-                f"[remote rejected] {branch_name} - force push to protected branch is not allowed",
-                1,
-            )
-
-        return HookResult(True, "OK")
-
-    def _is_force_push(self, old_sha: str, new_sha: str) -> bool:
-        try:
-            result = __import__("subprocess").run(
-                ["git", "-C", str(self.repo.path), "merge-base", "--is-ancestor", old_sha, new_sha],
-                capture_output=True,
-            )
-            return result.returncode != 0
-        except Exception:
-            return False
+        return HookResult(
+            False,
+            f"[remote rejected] {branch_name} - direct push to protected branch is not allowed, use merge request",
+            1,
+        )

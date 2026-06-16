@@ -1,7 +1,7 @@
 import hashlib
 import io
 import os
-import struct
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -11,6 +11,9 @@ from filelock import FileLock
 
 from .hooks import ServerHooks
 from .repository import Repository
+
+
+ZERO_SHA = "0" * 40
 
 
 def read_pkt_line(stream: BinaryIO) -> Optional[bytes]:
@@ -115,52 +118,108 @@ class RefUpdater:
         self.repo = repo
         self.lock_path = repo.path / "refs.lock"
 
-    def atomically_update_refs(self, updates: List[Tuple[str, str, str]]) -> Tuple[bool, List[str]]:
+    def atomic_push(
+        self,
+        updates: List[Tuple[str, str, str]],
+        hooks: ServerHooks,
+    ) -> Tuple[bool, List[Tuple[bool, str]]]:
+        """
+        原子推送：所有校验通过才一起写入，任何一个失败则全部回滚。
+
+        流程：
+        1. 获取全局文件锁，阻止并发推送
+        2. 在锁内逐一校验：
+           a. 钩子拦截（受保护分支等）
+           b. CAS 比较 old_sha 与当前 ref 值
+           c. 新分支创建时检查远端是否已存在
+        3. 全部校验通过后，逐条写入新 ref 值
+        4. 任何一步校验失败，直接返回错误，不做任何写入
+        """
         lock = FileLock(str(self.lock_path), timeout=30)
         with lock:
-            errors = []
-            for old_sha, new_sha, ref_name in updates:
-                ok, msg = self._update_one_ref(old_sha, new_sha, ref_name)
-                if not ok:
-                    errors.append(msg)
-            if errors:
-                return False, errors
-            return True, []
+            validations = self._validate_all(updates, hooks)
+            has_error = any(not ok for ok, _ in validations)
+            if has_error:
+                return False, validations
 
-    def _update_one_ref(self, old_sha: str, new_sha: str, ref_name: str) -> Tuple[bool, str]:
-        zero_sha = "0" * 40
-        ref_path = self.repo.path / ref_name
+            self._apply_all(updates)
+            return True, [(True, "") for _ in updates]
 
+    def _validate_all(
+        self,
+        updates: List[Tuple[str, str, str]],
+        hooks: ServerHooks,
+    ) -> List[Tuple[bool, str]]:
+        results = []
+        for old_sha, new_sha, ref_name in updates:
+            hook_result = hooks.update(ref_name, old_sha, new_sha)
+            if not hook_result.allowed:
+                results.append((False, hook_result.message))
+                continue
+
+            cas_ok, cas_msg = self._validate_cas(old_sha, new_sha, ref_name)
+            if not cas_ok:
+                results.append((False, cas_msg))
+                continue
+
+            results.append((True, ""))
+        return results
+
+    def _validate_cas(self, old_sha: str, new_sha: str, ref_name: str) -> Tuple[bool, str]:
         current_sha = self.repo.get_ref(ref_name)
 
-        if old_sha != zero_sha and current_sha != old_sha:
-            return False, f"[rejected] {ref_name} (non-fast-forward or stale old value, expected {old_sha}, got {current_sha})"
+        if old_sha == ZERO_SHA:
+            if current_sha is not None:
+                return False, f"[rejected] {ref_name} - branch already exists on remote"
+        else:
+            if current_sha is None:
+                return False, f"[rejected] {ref_name} - stale old value, ref does not exist on remote (expected {old_sha})"
+            if current_sha != old_sha:
+                return False, f"[rejected] {ref_name} - non-fast-forward, old value mismatch (expected {old_sha}, got {current_sha})"
 
-        if new_sha == zero_sha:
-            if ref_path.exists():
-                ref_path.unlink()
-            return True, ""
-
-        ref_path.parent.mkdir(parents=True, exist_ok=True)
-        ref_path.write_text(new_sha + "\n")
         return True, ""
 
-    def verify_object_exists(self, sha: str) -> bool:
-        try:
-            result = subprocess.run(
-                ["git", "-C", str(self.repo.path), "cat-file", "-e", sha],
-                capture_output=True,
-            )
-            return result.returncode == 0
-        except Exception:
-            return False
+    def _apply_all(self, updates: List[Tuple[str, str, str]]) -> None:
+        for old_sha, new_sha, ref_name in updates:
+            ref_path = self.repo.path / ref_name
+            if new_sha == ZERO_SHA:
+                if ref_path.exists():
+                    ref_path.unlink()
+            else:
+                ref_path.parent.mkdir(parents=True, exist_ok=True)
+                ref_path.write_text(new_sha + "\n")
+
+    def verify_objects_exist(self, shas: List[str]) -> Tuple[bool, Optional[str]]:
+        for sha in shas:
+            if sha == ZERO_SHA:
+                continue
+            try:
+                result = subprocess.run(
+                    ["git", "-C", str(self.repo.path), "cat-file", "-e", sha],
+                    capture_output=True,
+                )
+                if result.returncode != 0:
+                    return False, f"object {sha} not found in repository"
+            except Exception as e:
+                return False, f"object {sha} verification failed: {e}"
+        return True, None
+
+    def verify_new_commits_reachable(self, updates: List[Tuple[str, str, str]]) -> Tuple[bool, Optional[str]]:
+        """
+        校验所有非零的 new_sha 对象是否真的存在且可读。
+        对于非删除操作（new_sha != 0...0），检查对象是否存在。
+        """
+        new_shas = [new_sha for old_sha, new_sha, ref_name in updates if new_sha != ZERO_SHA]
+        if not new_shas:
+            return True, None
+        return self.verify_objects_exist(new_shas)
 
 
 class GitSmartHTTP:
-    def __init__(self, repo: Repository):
+    def __init__(self, repo: Repository, bypass_protection: bool = False):
         self.repo = repo
         self.ref_updater = RefUpdater(repo)
-        self.hooks = ServerHooks(repo)
+        self.hooks = ServerHooks(repo, bypass_protection=bypass_protection)
 
     def info_refs(self, service: str) -> bytes:
         if service == "git-upload-pack":
@@ -198,63 +257,83 @@ class GitSmartHTTP:
     def receive_pack(self, body: bytes) -> bytes:
         updates, caps, pack_data = parse_receive_pack_body(body)
 
+        if not updates:
+            return self._build_receive_response([], [], "report-status" in caps)
+
         hook_result = self.hooks.pre_receive(updates)
         if not hook_result.allowed:
-            return self._build_receive_response(updates, [(False, hook_result.message) for _ in updates])
+            return self._build_receive_response(
+                updates,
+                [(False, hook_result.message) for _ in updates],
+                "report-status" in caps,
+            )
 
-        if pack_data:
-            self._write_pack_file(pack_data)
-            index_ok = self._index_pack_file()
-            if not index_ok:
-                return self._build_receive_response(
-                    updates,
-                    [(False, "[remote rejected] pack file verification failed") for _ in updates],
-                )
-
-        results = []
-        has_report_status = "report-status" in caps
-        for old_sha, new_sha, ref_name in updates:
-            hook_result = self.hooks.update(ref_name, old_sha, new_sha)
-            if not hook_result.allowed:
-                results.append((False, hook_result.message))
-                continue
-            ok, msgs = self.ref_updater.atomically_update_refs([(old_sha, new_sha, ref_name)])
-            if ok:
-                results.append((True, ""))
+        has_new_objects = any(new_sha != ZERO_SHA for _, new_sha, _ in updates)
+        if has_new_objects:
+            if not pack_data:
+                has_all = self._all_objects_already_present(updates)
+                if not has_all:
+                    return self._build_receive_response(
+                        updates,
+                        [(False, "[remote rejected] no pack data received and objects not present on server") for _ in updates],
+                        "report-status" in caps,
+                    )
             else:
-                results.append((False, msgs[0] if msgs else "unknown error"))
+                pack_ok, pack_error = self._receive_and_index_pack(pack_data)
+                if not pack_ok:
+                    return self._build_receive_response(
+                        updates,
+                        [(False, f"[remote rejected] pack file error: {pack_error}") for _ in updates],
+                        "report-status" in caps,
+                    )
 
+        objects_ok, objects_error = self.ref_updater.verify_new_commits_reachable(updates)
+        if not objects_ok:
+            return self._build_receive_response(
+                updates,
+                [(False, f"[remote rejected] object verification failed: {objects_error}") for _ in updates],
+                "report-status" in caps,
+            )
+
+        success, results = self.ref_updater.atomic_push(updates, self.hooks)
+        has_report_status = "report-status" in caps
         return self._build_receive_response(updates, results, has_report_status)
 
-    def _write_pack_file(self, data: bytes) -> Path:
+    def _all_objects_already_present(self, updates: List[Tuple[str, str, str]]) -> bool:
+        new_shas = [new_sha for _, new_sha, _ in updates if new_sha != ZERO_SHA]
+        ok, _ = self.ref_updater.verify_objects_exist(new_shas)
+        return ok
+
+    def _receive_and_index_pack(self, data: bytes) -> Tuple[bool, Optional[str]]:
         obj_dir = self.repo.path / "objects"
         pack_dir = obj_dir / "pack"
         pack_dir.mkdir(parents=True, exist_ok=True)
 
         sha = hashlib.sha1(data).hexdigest()
         pack_path = pack_dir / f"pack-{sha}.pack"
-        pack_path.write_bytes(data)
-        return pack_path
 
-    def _index_pack_file(self) -> bool:
-        pack_dir = self.repo.path / "objects" / "pack"
-        pack_files = list(pack_dir.glob("tmp_pack_*.pack")) + list(pack_dir.glob("pack-*.pack"))
+        if not pack_path.exists():
+            pack_path.write_bytes(data)
 
-        for pack_file in pack_files:
-            idx_file = pack_file.with_suffix(".idx")
-            if idx_file.exists():
-                continue
+        idx_path = pack_path.with_suffix(".idx")
+        if not idx_path.exists():
             try:
                 result = subprocess.run(
-                    ["git", "index-pack", "--fix-thin", str(pack_file)],
+                    ["git", "index-pack", "--fix-thin", str(pack_path)],
                     capture_output=True,
                     cwd=str(self.repo.path),
                 )
                 if result.returncode != 0:
-                    return False
-            except Exception:
-                return False
-        return True
+                    stderr = result.stderr.decode("utf-8", errors="replace").strip()
+                    if pack_path.exists():
+                        pack_path.unlink()
+                    return False, f"index-pack failed: {stderr}"
+            except Exception as e:
+                if pack_path.exists():
+                    pack_path.unlink()
+                return False, f"index-pack error: {e}"
+
+        return True, None
 
     def _build_receive_response(
         self,
@@ -264,7 +343,11 @@ class GitSmartHTTP:
     ) -> bytes:
         out = io.BytesIO()
         if report_status:
-            out.write(write_pkt_line(b"unpack ok\n"))
+            any_failed = any(not ok for ok, _ in results)
+            if any_failed:
+                out.write(write_pkt_line(b"unpack error\n"))
+            else:
+                out.write(write_pkt_line(b"unpack ok\n"))
             for (old_sha, new_sha, ref_name), (ok, msg) in zip(updates, results):
                 if ok:
                     out.write(write_pkt_line(f"ok {ref_name}\n".encode("utf-8")))
