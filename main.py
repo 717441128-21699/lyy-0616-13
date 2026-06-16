@@ -216,9 +216,22 @@ async def git_upload_pack(owner: str, repo_name: str, request: Request):
 async def git_receive_pack(owner: str, repo_name: str, request: Request):
     repo = _get_repo_or_404(owner, repo_name)
     body = await request.body()
+    print(f"\n=== DEBUG receive_pack ===")
+    print(f"Body length: {len(body)}")
+    print(f"Content-Type req: {request.headers.get('content-type')}")
+    from git_host.protocol import parse_receive_pack_body
+    updates, caps, pack_data = parse_receive_pack_body(body)
+    print(f"Updates: {updates}")
+    print(f"Caps: {caps}")
+    print(f"Pack data length: {len(pack_data)}")
     smart_http = GitSmartHTTP(repo)
     try:
         data = smart_http.receive_pack(body)
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Receive-pack error: {e}")
+    print(f"Response length: {len(data)}")
+    print(f"Response hex: {data.hex()}")
+    print(f"=== END DEBUG ===\n")
     return FastAPIResponse(content=data, media_type="application/x-git-receive-pack-result")

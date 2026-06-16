@@ -118,6 +118,23 @@ class RefUpdater:
         self.repo = repo
         self.lock_path = repo.path / "refs.lock"
 
+    def validate_atomic_push(
+        self,
+        updates: List[Tuple[str, str, str]],
+        hooks: ServerHooks,
+    ) -> Tuple[bool, List[Tuple[bool, str]]]:
+        """
+        原子推送的预校验阶段：只做 CAS 比较和钩子检查，不做实际写入。
+        所有校验在文件锁内执行，保证并发一致性。
+        """
+        lock = FileLock(str(self.lock_path), timeout=30)
+        with lock:
+            validations = self._validate_all(updates, hooks)
+            has_error = any(not ok for ok, _ in validations)
+            if has_error:
+                return False, validations
+            return True, [(True, "") for _ in updates]
+
     def atomic_push(
         self,
         updates: List[Tuple[str, str, str]],
@@ -125,15 +142,6 @@ class RefUpdater:
     ) -> Tuple[bool, List[Tuple[bool, str]]]:
         """
         原子推送：所有校验通过才一起写入，任何一个失败则全部回滚。
-
-        流程：
-        1. 获取全局文件锁，阻止并发推送
-        2. 在锁内逐一校验：
-           a. 钩子拦截（受保护分支等）
-           b. CAS 比较 old_sha 与当前 ref 值
-           c. 新分支创建时检查远端是否已存在
-        3. 全部校验通过后，逐条写入新 ref 值
-        4. 任何一步校验失败，直接返回错误，不做任何写入
         """
         lock = FileLock(str(self.lock_path), timeout=30)
         with lock:
@@ -257,47 +265,62 @@ class GitSmartHTTP:
     def receive_pack(self, body: bytes) -> bytes:
         updates, caps, pack_data = parse_receive_pack_body(body)
 
-        if not updates:
-            return self._build_receive_response([], [], "report-status" in caps)
+        if updates:
+            hook_result = self.hooks.pre_receive(updates)
+            if not hook_result.allowed:
+                return self._build_receive_response(
+                    updates,
+                    [(False, hook_result.message) for _ in updates],
+                    "report-status" in caps or "report-status-v2" in caps,
+                    "side-band-64k" in caps,
+                )
 
-        hook_result = self.hooks.pre_receive(updates)
-        if not hook_result.allowed:
-            return self._build_receive_response(
-                updates,
-                [(False, hook_result.message) for _ in updates],
-                "report-status" in caps,
-            )
-
-        has_new_objects = any(new_sha != ZERO_SHA for _, new_sha, _ in updates)
-        if has_new_objects:
-            if not pack_data:
-                has_all = self._all_objects_already_present(updates)
-                if not has_all:
-                    return self._build_receive_response(
-                        updates,
-                        [(False, "[remote rejected] no pack data received and objects not present on server") for _ in updates],
-                        "report-status" in caps,
-                    )
-            else:
+            has_new_objects = any(new_sha != ZERO_SHA for _, new_sha, _ in updates)
+            if has_new_objects and pack_data:
                 pack_ok, pack_error = self._receive_and_index_pack(pack_data)
                 if not pack_ok:
                     return self._build_receive_response(
                         updates,
                         [(False, f"[remote rejected] pack file error: {pack_error}") for _ in updates],
-                        "report-status" in caps,
+                        "report-status" in caps or "report-status-v2" in caps,
+                        "side-band-64k" in caps,
                     )
 
-        objects_ok, objects_error = self.ref_updater.verify_new_commits_reachable(updates)
-        if not objects_ok:
-            return self._build_receive_response(
-                updates,
-                [(False, f"[remote rejected] object verification failed: {objects_error}") for _ in updates],
-                "report-status" in caps,
-            )
+            objects_ok, objects_error = self.ref_updater.verify_new_commits_reachable(updates)
+            if not objects_ok:
+                return self._build_receive_response(
+                    updates,
+                    [(False, f"[remote rejected] object verification failed: {objects_error}") for _ in updates],
+                    "report-status" in caps or "report-status-v2" in caps,
+                    "side-band-64k" in caps,
+                )
 
-        success, results = self.ref_updater.atomic_push(updates, self.hooks)
-        has_report_status = "report-status" in caps
-        return self._build_receive_response(updates, results, has_report_status)
+            success, results = self.ref_updater.validate_atomic_push(updates, self.hooks)
+            if not success:
+                return self._build_receive_response(
+                    updates,
+                    results,
+                    "report-status" in caps or "report-status-v2" in caps,
+                    "side-band-64k" in caps,
+                )
+
+        try:
+            process = subprocess.run(
+                ["git", "-C", str(self.repo.path), "receive-pack", "--stateless-rpc", "."],
+                input=body,
+                capture_output=True,
+                check=True,
+            )
+            return process.stdout
+        except subprocess.CalledProcessError as e:
+            stderr = e.stderr.decode("utf-8", errors="replace").strip()
+            updates_out, caps_out, _ = parse_receive_pack_body(body)
+            return self._build_receive_response(
+                updates_out,
+                [(False, f"[remote rejected] {stderr}") for _ in updates_out],
+                "report-status" in caps_out or "report-status-v2" in caps_out,
+                "side-band-64k" in caps_out,
+            )
 
     def _all_objects_already_present(self, updates: List[Tuple[str, str, str]]) -> bool:
         new_shas = [new_sha for _, new_sha, _ in updates if new_sha != ZERO_SHA]
@@ -311,27 +334,33 @@ class GitSmartHTTP:
 
         sha = hashlib.sha1(data).hexdigest()
         pack_path = pack_dir / f"pack-{sha}.pack"
-
-        if not pack_path.exists():
-            pack_path.write_bytes(data)
-
         idx_path = pack_path.with_suffix(".idx")
-        if not idx_path.exists():
-            try:
-                result = subprocess.run(
-                    ["git", "index-pack", "--fix-thin", str(pack_path)],
-                    capture_output=True,
-                    cwd=str(self.repo.path),
-                )
-                if result.returncode != 0:
-                    stderr = result.stderr.decode("utf-8", errors="replace").strip()
-                    if pack_path.exists():
-                        pack_path.unlink()
-                    return False, f"index-pack failed: {stderr}"
-            except Exception as e:
-                if pack_path.exists():
-                    pack_path.unlink()
-                return False, f"index-pack error: {e}"
+
+        if idx_path.exists():
+            return True, None
+
+        try:
+            result = subprocess.run(
+                ["git", "index-pack", "--fix-thin", "--stdin", f"--keep=git-host-{sha}"],
+                input=data,
+                capture_output=True,
+                cwd=str(self.repo.path),
+            )
+            if result.returncode != 0:
+                stderr = result.stderr.decode("utf-8", errors="replace").strip()
+                for f in pack_dir.glob(f"pack-{sha}.*"):
+                    try:
+                        f.unlink()
+                    except Exception:
+                        pass
+                return False, f"index-pack failed: {stderr}"
+        except Exception as e:
+            for f in pack_dir.glob(f"pack-{sha}.*"):
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+            return False, f"index-pack error: {e}"
 
         return True, None
 
@@ -340,18 +369,42 @@ class GitSmartHTTP:
         updates: List[Tuple[str, str, str]],
         results: List[Tuple[bool, str]],
         report_status: bool = False,
+        side_band_64k: bool = False,
     ) -> bytes:
         out = io.BytesIO()
+        inner = io.BytesIO()
         if report_status:
             any_failed = any(not ok for ok, _ in results)
             if any_failed:
-                out.write(write_pkt_line(b"unpack error\n"))
+                inner.write(write_pkt_line(b"unpack error\n"))
             else:
-                out.write(write_pkt_line(b"unpack ok\n"))
+                inner.write(write_pkt_line(b"unpack ok\n"))
             for (old_sha, new_sha, ref_name), (ok, msg) in zip(updates, results):
                 if ok:
-                    out.write(write_pkt_line(f"ok {ref_name}\n".encode("utf-8")))
+                    inner.write(write_pkt_line(f"ok {ref_name}\n".encode("utf-8")))
                 else:
-                    out.write(write_pkt_line(f"ng {ref_name} {msg}\n".encode("utf-8")))
+                    clean_msg = msg.replace("\n", " ").strip()
+                    inner.write(write_pkt_line(f"ng {ref_name} {clean_msg}\n".encode("utf-8")))
+        inner_bytes = inner.getvalue()
+
+        if side_band_64k:
+            if inner_bytes:
+                payload = b"\x01" + inner_bytes
+                length = len(payload) + 4
+                if length > 0xFFFF:
+                    chunks = []
+                    pos = 0
+                    max_chunk = 0xFFFF - 5
+                    while pos < len(inner_bytes):
+                        chunk = inner_bytes[pos:pos+max_chunk]
+                        chunks.append(b"\x01" + chunk)
+                        pos += max_chunk
+                    for c in chunks:
+                        out.write(f"{len(c)+4:04x}".encode("ascii") + c)
+                else:
+                    out.write(f"{length:04x}".encode("ascii") + payload)
+        else:
+            out.write(inner_bytes)
+
         out.write(flush_pkt())
         return out.getvalue()

@@ -340,10 +340,21 @@ curl -X POST http://localhost:8000/api/repos/alice/demo/merge_requests \
   -d '{"title": "Add more docs", "source_branch": "feature/add-doc", "target_branch": "main"}'
 ```
 
-### 4. 尝试强制推送受保护分支（会被拒绝）
+### 4. 尝试直接推送受保护分支（会被拒绝）
 
 ```bash
-git reset --hard HEAD~1
+# 正常推送 main 会被拒绝
+git push origin main
+# 报错: ! [remote rejected] main - direct push to protected branch is not allowed, use merge request
+
+# 强制推送也会被拒绝
 git push --force origin main
-# 报错: ! [remote rejected] main - force push to protected branch is not allowed
+# 报错: ! [remote rejected] main - direct push to protected branch is not allowed, use merge request
+
+# 正确做法：推到 feature 分支，再通过 MR 合入 main
+git push origin feature/add-doc
+curl -X POST http://localhost:8000/api/repos/alice/demo/merge_requests \
+  -H "Authorization: Bearer admin-token-123" \
+  -H "Content-Type: application/json" \
+  -d '{"title": "Add docs", "source_branch": "feature/add-doc", "target_branch": "main"}'
 ```
